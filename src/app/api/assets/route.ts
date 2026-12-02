@@ -1,0 +1,152 @@
+import { NextResponse } from 'next/server';
+import { Prisma } from '@prisma/client';
+import { z } from 'zod';
+import { prisma } from '@/lib/prisma';
+import { normalizeTicker } from '@/lib/domain/market-utils';
+import { ASSET_CLASS_META, type AssetClassType } from '@/lib/domain/types';
+
+const createAssetSchema = z.object({
+  portfolioId: z.string().min(1),
+  classType: z.enum([
+    'RENDA_FIXA',
+    'ACOES_NACIONAIS',
+    'FIIS',
+    'CRIPTO',
+    'INTERNACIONAL',
+  ]),
+  ticker: z.string().trim().min(1, 'Informe o ticker ou código do título').max(40),
+  name: z.string().trim().min(1, 'Informe o nome do ativo').max(140),
+  cnpj: z.string().trim().max(24).optional().nullable(),
+  broker: z.string().trim().max(80).optional().nullable(),
+  isTaxExempt: z.boolean().default(false),
+  isForeignExchange: z.boolean().default(false),
+  score: z.number().int().min(0).max(20).optional(),
+  useManualScore: z.boolean().optional(),
+  manualPrice: z.number().positive().optional().nullable(),
+  manualDY: z.number().min(0).max(1).optional().nullable(),
+  fixedIncomeDetails: z
+    .object({
+      subtype: z.enum(['TESOURO', 'CDB', 'LCI', 'LCA', 'OUTRO']).optional(),
+      issuerName: z.string().trim().max(120).optional(),
+      indexer: z.enum(['PRE', 'CDI', 'IPCA', 'SELIC']),
+      contractedRate: z.number().min(0),
+      maturityDate: z.string().optional(),
+      currentValue: z.number().min(0).optional(),
+      applicationDate: z.string().optional(),
+    })
+    .optional()
+    .nullable(),
+  initialTransaction: z
+    .object({
+      quantity: z.number().positive(),
+      unitPrice: z.number().min(0),
+      fees: z.number().min(0).default(0),
+      date: z.string().optional(),
+      notes: z.string().optional(),
+    })
+    .optional()
+    .nullable(),
+});
+
+export async function POST(request: Request) {
+  try {
+    const body = await request.json();
+    const parsed = createAssetSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' },
+        { status: 400 }
+      );
+    }
+
+    const data = parsed.data;
+    const cls = data.classType as AssetClassType;
+    const normalized = normalizeTicker(data.ticker, cls);
+    const meta = ASSET_CLASS_META[cls];
+
+    const useManualScore = data.useManualScore ?? meta.defaultManualScore;
+    const defaultScore = useManualScore ? (data.score ?? 5) : (data.score ?? 0);
+
+    // Check duplicate ticker in same portfolio
+    const duplicate = await prisma.asset.findUnique({
+      where: {
+        portfolioId_ticker: {
+          portfolioId: data.portfolioId,
+          ticker: normalized.ticker,
+        },
+      },
+    });
+
+    if (duplicate) {
+      return NextResponse.json(
+        { error: `O ativo ${normalized.ticker} já está cadastrado nesta carteira.` },
+        { status: 409 }
+      );
+    }
+
+    const fiDetails = data.fixedIncomeDetails
+      ? {
+          ...data.fixedIncomeDetails,
+          currentValue:
+            data.fixedIncomeDetails.currentValue ??
+            (data.initialTransaction
+              ? data.initialTransaction.quantity * data.initialTransaction.unitPrice
+              : 0),
+        }
+      : null;
+
+    const asset = await prisma.asset.create({
+      data: {
+        portfolioId: data.portfolioId,
+        classType: cls,
+        ticker: normalized.ticker,
+        name: data.name,
+        cnpj: data.cnpj || null,
+        broker: data.broker || null,
+        isTaxExempt: data.isTaxExempt,
+        isForeignExchange: data.isForeignExchange,
+        fixedIncomeDetails: fiDetails ? JSON.stringify(fiDetails) : null,
+        score: defaultScore,
+        useManualScore,
+        manualPrice:
+          data.manualPrice !== null && data.manualPrice !== undefined
+            ? new Prisma.Decimal(data.manualPrice.toString())
+            : null,
+        manualDY:
+          data.manualDY !== null && data.manualDY !== undefined
+            ? new Prisma.Decimal(data.manualDY.toString())
+            : null,
+        ...(data.initialTransaction
+          ? {
+              transactions: {
+                create: {
+                  type: 'BUY',
+                  date: data.initialTransaction.date
+                    ? new Date(data.initialTransaction.date)
+                    : new Date(),
+                  quantity: new Prisma.Decimal(
+                    data.initialTransaction.quantity.toString()
+                  ),
+                  unitPrice: new Prisma.Decimal(
+                    data.initialTransaction.unitPrice.toString()
+                  ),
+                  fees: new Prisma.Decimal(
+                    (data.initialTransaction.fees ?? 0).toString()
+                  ),
+                  notes: data.initialTransaction.notes ?? 'Posição inicial',
+                },
+              },
+            }
+          : {}),
+      },
+    });
+
+    return NextResponse.json({ id: asset.id, ticker: asset.ticker }, { status: 201 });
+  } catch (error) {
+    console.error('POST /api/assets error:', error);
+    return NextResponse.json(
+      { error: 'Não foi possível cadastrar o ativo.' },
+      { status: 500 }
+    );
+  }
+}
