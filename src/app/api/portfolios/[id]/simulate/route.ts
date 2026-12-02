@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import Decimal from 'decimal.js';
 import { z } from 'zod';
+import { safeParseJson } from '@/lib/api-helpers';
 import { getPortfolioDashboard } from '@/lib/portfolio-service';
 import { simulateContribution } from '@/lib/domain/rebalancer';
 
@@ -14,8 +15,10 @@ export async function POST(
   context: { params: { id: string } }
 ) {
   try {
-    const body = await request.json();
-    const parsed = simulateSchema.safeParse(body);
+    const jsonResult = await safeParseJson(request);
+    if (!jsonResult.ok) return jsonResult.response;
+
+    const parsed = simulateSchema.safeParse(jsonResult.data);
     if (!parsed.success) {
       return NextResponse.json(
         { error: 'Informe um valor de aporte válido.' },

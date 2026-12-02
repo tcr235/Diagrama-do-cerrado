@@ -3,12 +3,18 @@ import { Prisma } from '@prisma/client';
 import Decimal from 'decimal.js';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
+import { safeParseJson } from '@/lib/api-helpers';
+import {
+  parseDecimalSafe,
+  parseInputDateToUtcNoon,
+  toBrazilCalendarDateKey,
+} from '@/lib/domain/types';
 
 const createDividendSchema = z.object({
   assetId: z.string().min(1),
   paymentDate: z.string().min(1),
   type: z.enum(['DIVIDENDO', 'JCP', 'RENDIMENTO_FII', 'CUPOM_RF']),
-  netAmount: z.number().positive('O valor líquido deve ser maior que zero.'),
+  netAmount: z.union([z.number(), z.string()]).transform((v) => String(v)),
   notes: z.string().trim().max(300).optional().nullable(),
 });
 
@@ -27,10 +33,10 @@ export async function GET(request: Request) {
       orderBy: [{ paymentDate: 'desc' }, { createdAt: 'desc' }],
     });
 
-    // Aggregate by YYYY-MM for monthly chart
+    // Aggregate by YYYY-MM (Brazilian calendar) for monthly chart
     const monthlyMap = new Map<string, Decimal>();
     for (const log of logs) {
-      const monthKey = log.paymentDate.toISOString().slice(0, 7);
+      const monthKey = toBrazilCalendarDateKey(log.paymentDate).slice(0, 7);
       const prev = monthlyMap.get(monthKey) ?? new Decimal(0);
       monthlyMap.set(monthKey, prev.plus(new Decimal(log.netAmount.toString())));
     }
@@ -67,8 +73,10 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const parsed = createDividendSchema.safeParse(body);
+    const jsonResult = await safeParseJson(request);
+    if (!jsonResult.ok) return jsonResult.response;
+
+    const parsed = createDividendSchema.safeParse(jsonResult.data);
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' },
@@ -77,12 +85,36 @@ export async function POST(request: Request) {
     }
 
     const { assetId, paymentDate, type, netAmount, notes } = parsed.data;
+    const netAmountDec = parseDecimalSafe(netAmount);
+    if (!netAmountDec || netAmountDec.lte(0)) {
+      return NextResponse.json(
+        { error: 'O valor líquido deve ser maior que zero.' },
+        { status: 400 }
+      );
+    }
+
+    const parsedDate = parseInputDateToUtcNoon(paymentDate);
+    if (!parsedDate) {
+      return NextResponse.json(
+        { error: 'Data de pagamento inválida.' },
+        { status: 400 }
+      );
+    }
+
+    const asset = await prisma.asset.findUnique({
+      where: { id: assetId },
+      select: { id: true },
+    });
+    if (!asset) {
+      return NextResponse.json({ error: 'Ativo não encontrado.' }, { status: 404 });
+    }
+
     const log = await prisma.dividendLog.create({
       data: {
         assetId,
-        paymentDate: new Date(paymentDate),
+        paymentDate: parsedDate,
         type,
-        netAmount: new Prisma.Decimal(netAmount.toString()),
+        netAmount: new Prisma.Decimal(netAmountDec.toString()),
         notes: notes || null,
       },
     });

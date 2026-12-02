@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
+import { safeParseJson } from '@/lib/api-helpers';
 
 const carryoverSchema = z.object({
   year: z.number().int().min(2000).max(2100),
@@ -14,8 +15,10 @@ export async function PUT(
   context: { params: { id: string } }
 ) {
   try {
-    const body = await request.json();
-    const parsed = carryoverSchema.safeParse(body);
+    const jsonResult = await safeParseJson(request);
+    if (!jsonResult.ok) return jsonResult.response;
+
+    const parsed = carryoverSchema.safeParse(jsonResult.data);
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0]?.message ?? 'Valores de prejuízo inválidos.' },
@@ -33,7 +36,7 @@ export async function PUT(
 
     const { year, acoesSwingLoss, fiisLoss } = parsed.data;
 
-    await Promise.all([
+    await prisma.$transaction([
       prisma.taxLossCarryover.upsert({
         where: {
           portfolioId_year_category: {

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
+import { safeParseJson } from '@/lib/api-helpers';
 
 const answersSchema = z.object({
   answers: z.array(
@@ -16,8 +17,10 @@ export async function PUT(
   context: { params: { id: string } }
 ) {
   try {
-    const body = await request.json();
-    const parsed = answersSchema.safeParse(body);
+    const jsonResult = await safeParseJson(request);
+    if (!jsonResult.ok) return jsonResult.response;
+
+    const parsed = answersSchema.safeParse(jsonResult.data);
     if (!parsed.success) {
       return NextResponse.json({ error: 'Respostas inválidas.' }, { status: 400 });
     }
@@ -30,42 +33,63 @@ export async function PUT(
       return NextResponse.json({ error: 'Ativo não encontrado.' }, { status: 404 });
     }
 
-    for (const item of parsed.data.answers) {
-      await prisma.assetCriterionAnswer.upsert({
+    const criterionIds = Array.from(
+      new Set(parsed.data.answers.map((a) => a.criterionId))
+    );
+    if (criterionIds.length > 0) {
+      const validCriteria = await prisma.criterion.findMany({
         where: {
-          assetId_criterionId: {
-            assetId: asset.id,
-            criterionId: item.criterionId,
-          },
+          id: { in: criterionIds },
+          classType: asset.classType,
         },
-        create: {
-          assetId: asset.id,
-          criterionId: item.criterionId,
-          answer: item.answer,
-        },
-        update: {
-          answer: item.answer,
-        },
+        select: { id: true },
       });
+      if (validCriteria.length !== criterionIds.length) {
+        return NextResponse.json(
+          { error: 'Um ou mais critérios não existem ou não pertencem à classe deste ativo.' },
+          { status: 400 }
+        );
+      }
     }
 
-    // Recalculate score from all active criteria answers for this asset
-    const allAnswers = await prisma.assetCriterionAnswer.findMany({
-      where: {
-        assetId: asset.id,
-        answer: true,
-        criterion: { active: true, classType: asset.classType },
-      },
-    });
+    const newScore = await prisma.$transaction(async (prismaTx) => {
+      for (const item of parsed.data.answers) {
+        await prismaTx.assetCriterionAnswer.upsert({
+          where: {
+            assetId_criterionId: {
+              assetId: asset.id,
+              criterionId: item.criterionId,
+            },
+          },
+          create: {
+            assetId: asset.id,
+            criterionId: item.criterionId,
+            answer: item.answer,
+          },
+          update: {
+            answer: item.answer,
+          },
+        });
+      }
 
-    const newScore = allAnswers.length;
+      const allAnswers = await prismaTx.assetCriterionAnswer.findMany({
+        where: {
+          assetId: asset.id,
+          answer: true,
+          criterion: { active: true, classType: asset.classType },
+        },
+      });
 
-    await prisma.asset.update({
-      where: { id: asset.id },
-      data: {
-        score: newScore,
-        useManualScore: false,
-      },
+      const score = allAnswers.length;
+      await prismaTx.asset.update({
+        where: { id: asset.id },
+        data: {
+          score,
+          useManualScore: false,
+        },
+      });
+
+      return score;
     });
 
     return NextResponse.json({ assetId: asset.id, score: newScore });

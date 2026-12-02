@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
+import { safeParseJson } from '@/lib/api-helpers';
 import { getOrCreateSystemSettings } from '@/lib/portfolio-service';
 
 const updateSettingsSchema = z.object({
@@ -30,8 +31,10 @@ export async function GET() {
 
 export async function PATCH(request: Request) {
   try {
-    const body = await request.json();
-    const parsed = updateSettingsSchema.safeParse(body);
+    const jsonResult = await safeParseJson(request);
+    if (!jsonResult.ok) return jsonResult.response;
+
+    const parsed = updateSettingsSchema.safeParse(jsonResult.data);
     if (!parsed.success) {
       return NextResponse.json(
         { error: 'Taxas macroeconômicas inválidas.' },

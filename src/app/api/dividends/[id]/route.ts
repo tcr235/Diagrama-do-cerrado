@@ -6,6 +6,13 @@ export async function DELETE(
   context: { params: { id: string } }
 ) {
   try {
+    const existing = await prisma.dividendLog.findUnique({
+      where: { id: context.params.id },
+      select: { id: true },
+    });
+    if (!existing) {
+      return NextResponse.json({ error: 'Provento não encontrado.' }, { status: 404 });
+    }
     await prisma.dividendLog.delete({ where: { id: context.params.id } });
     return NextResponse.json({ deleted: true });
   } catch (error) {

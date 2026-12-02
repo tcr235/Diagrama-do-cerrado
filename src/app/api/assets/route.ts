@@ -2,8 +2,15 @@ import { NextResponse } from 'next/server';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
+import { safeParseJson } from '@/lib/api-helpers';
 import { normalizeTicker } from '@/lib/domain/market-utils';
-import { ASSET_CLASS_META, type AssetClassType } from '@/lib/domain/types';
+import {
+  ASSET_CLASS_META,
+  parseDecimalSafe,
+  parseInputDateToUtcNoon,
+  todayBrazilIso,
+  type AssetClassType,
+} from '@/lib/domain/types';
 
 const createAssetSchema = z.object({
   portfolioId: z.string().min(1),
@@ -38,9 +45,9 @@ const createAssetSchema = z.object({
     .nullable(),
   initialTransaction: z
     .object({
-      quantity: z.number().positive(),
-      unitPrice: z.number().min(0),
-      fees: z.number().min(0).default(0),
+      quantity: z.union([z.number(), z.string()]),
+      unitPrice: z.union([z.number(), z.string()]),
+      fees: z.union([z.number(), z.string()]).optional().default(0),
       date: z.string().optional(),
       notes: z.string().optional(),
     })
@@ -50,8 +57,10 @@ const createAssetSchema = z.object({
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const parsed = createAssetSchema.safeParse(body);
+    const jsonResult = await safeParseJson(request);
+    if (!jsonResult.ok) return jsonResult.response;
+
+    const parsed = createAssetSchema.safeParse(jsonResult.data);
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' },
@@ -63,6 +72,56 @@ export async function POST(request: Request) {
     const cls = data.classType as AssetClassType;
     const normalized = normalizeTicker(data.ticker, cls);
     const meta = ASSET_CLASS_META[cls];
+
+    // Verify portfolio exists (return 404 cleanly instead of FK error 500)
+    const portfolio = await prisma.portfolio.findUnique({
+      where: { id: data.portfolioId },
+      select: { id: true },
+    });
+    if (!portfolio) {
+      return NextResponse.json({ error: 'Carteira não encontrada.' }, { status: 404 });
+    }
+
+    // Validate initial transaction numbers and date using Decimal & UTC-noon date parser
+    let initialTxValidated: {
+      quantity: string;
+      unitPrice: string;
+      fees: string;
+      initialCostRounded: number;
+      date: Date;
+      notes: string;
+    } | null = null;
+
+    if (data.initialTransaction) {
+      const qtyDec = parseDecimalSafe(data.initialTransaction.quantity);
+      const priceDec = parseDecimalSafe(data.initialTransaction.unitPrice);
+      const feesDec = parseDecimalSafe(data.initialTransaction.fees ?? 0);
+
+      if (!qtyDec || !priceDec || !feesDec || qtyDec.lte(0) || priceDec.lt(0) || feesDec.lt(0)) {
+        return NextResponse.json(
+          { error: 'Quantidade, preço e taxas da posição inicial devem ser valores válidos.' },
+          { status: 400 }
+        );
+      }
+
+      const rawDateStr = data.initialTransaction.date?.trim() || todayBrazilIso();
+      const parsedDate = parseInputDateToUtcNoon(rawDateStr);
+      if (!parsedDate) {
+        return NextResponse.json(
+          { error: 'Data da posição inicial inválida.' },
+          { status: 400 }
+        );
+      }
+
+      initialTxValidated = {
+        quantity: qtyDec.toString(),
+        unitPrice: priceDec.toString(),
+        fees: feesDec.toString(),
+        initialCostRounded: qtyDec.mul(priceDec).toDecimalPlaces(2).toNumber(),
+        date: parsedDate,
+        notes: data.initialTransaction.notes ?? 'Posição inicial',
+      };
+    }
 
     const useManualScore = data.useManualScore ?? meta.defaultManualScore;
     const defaultScore = useManualScore ? (data.score ?? 5) : (data.score ?? 0);
@@ -89,9 +148,7 @@ export async function POST(request: Request) {
           ...data.fixedIncomeDetails,
           currentValue:
             data.fixedIncomeDetails.currentValue ??
-            (data.initialTransaction
-              ? data.initialTransaction.quantity * data.initialTransaction.unitPrice
-              : 0),
+            (initialTxValidated ? initialTxValidated.initialCostRounded : 0),
         }
       : null;
 
@@ -116,24 +173,16 @@ export async function POST(request: Request) {
           data.manualDY !== null && data.manualDY !== undefined
             ? new Prisma.Decimal(data.manualDY.toString())
             : null,
-        ...(data.initialTransaction
+        ...(initialTxValidated
           ? {
               transactions: {
                 create: {
                   type: 'BUY',
-                  date: data.initialTransaction.date
-                    ? new Date(data.initialTransaction.date)
-                    : new Date(),
-                  quantity: new Prisma.Decimal(
-                    data.initialTransaction.quantity.toString()
-                  ),
-                  unitPrice: new Prisma.Decimal(
-                    data.initialTransaction.unitPrice.toString()
-                  ),
-                  fees: new Prisma.Decimal(
-                    (data.initialTransaction.fees ?? 0).toString()
-                  ),
-                  notes: data.initialTransaction.notes ?? 'Posição inicial',
+                  date: initialTxValidated.date,
+                  quantity: new Prisma.Decimal(initialTxValidated.quantity),
+                  unitPrice: new Prisma.Decimal(initialTxValidated.unitPrice),
+                  fees: new Prisma.Decimal(initialTxValidated.fees),
+                  notes: initialTxValidated.notes,
                 },
               },
             }

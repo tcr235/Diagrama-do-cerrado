@@ -3,8 +3,9 @@ import { Prisma } from '@prisma/client';
 import Decimal from 'decimal.js';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
+import { safeParseJson } from '@/lib/api-helpers';
 import { getPortfolioDashboard } from '@/lib/portfolio-service';
-import { ASSET_CLASS_LIST } from '@/lib/domain/types';
+import { ASSET_CLASS_LIST, type AssetClassType } from '@/lib/domain/types';
 
 const updatePortfolioSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
@@ -60,8 +61,10 @@ export async function PATCH(
   context: { params: { id: string } }
 ) {
   try {
-    const body = await request.json();
-    const parsed = updatePortfolioSchema.safeParse(body);
+    const jsonResult = await safeParseJson(request);
+    if (!jsonResult.ok) return jsonResult.response;
+
+    const parsed = updatePortfolioSchema.safeParse(jsonResult.data);
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' },
@@ -79,9 +82,10 @@ export async function PATCH(
     const { name, description, targetMonthlyIncome, emergencyReserveBalance, targets } =
       parsed.data;
 
+    let fullTargets: { classType: AssetClassType; targetPercentage: number }[] | null = null;
     if (targets) {
       const targetMap = new Map(targets.map((t) => [t.classType, t.targetPercentage]));
-      const fullTargets = ASSET_CLASS_LIST.map((cls) => ({
+      fullTargets = ASSET_CLASS_LIST.map((cls) => ({
         classType: cls,
         targetPercentage: targetMap.get(cls) ?? 0,
       }));
@@ -97,43 +101,47 @@ export async function PATCH(
           { status: 400 }
         );
       }
-
-      for (const item of fullTargets) {
-        await prisma.assetClassTarget.upsert({
-          where: {
-            portfolioId_classType: {
-              portfolioId: context.params.id,
-              classType: item.classType,
-            },
-          },
-          create: {
-            portfolioId: context.params.id,
-            classType: item.classType,
-            targetPercentage: new Prisma.Decimal(item.targetPercentage.toString()),
-          },
-          update: {
-            targetPercentage: new Prisma.Decimal(item.targetPercentage.toString()),
-          },
-        });
-      }
     }
 
-    await prisma.portfolio.update({
-      where: { id: context.params.id },
-      data: {
-        ...(name !== undefined ? { name } : {}),
-        ...(description !== undefined ? { description } : {}),
-        ...(targetMonthlyIncome !== undefined
-          ? { targetMonthlyIncome: new Prisma.Decimal(targetMonthlyIncome.toString()) }
-          : {}),
-        ...(emergencyReserveBalance !== undefined
-          ? {
-              emergencyReserveBalance: new Prisma.Decimal(
-                emergencyReserveBalance.toString()
-              ),
-            }
-          : {}),
-      },
+    await prisma.$transaction(async (prismaTx) => {
+      if (fullTargets) {
+        for (const item of fullTargets) {
+          await prismaTx.assetClassTarget.upsert({
+            where: {
+              portfolioId_classType: {
+                portfolioId: context.params.id,
+                classType: item.classType,
+              },
+            },
+            create: {
+              portfolioId: context.params.id,
+              classType: item.classType,
+              targetPercentage: new Prisma.Decimal(item.targetPercentage.toString()),
+            },
+            update: {
+              targetPercentage: new Prisma.Decimal(item.targetPercentage.toString()),
+            },
+          });
+        }
+      }
+
+      await prismaTx.portfolio.update({
+        where: { id: context.params.id },
+        data: {
+          ...(name !== undefined ? { name } : {}),
+          ...(description !== undefined ? { description } : {}),
+          ...(targetMonthlyIncome !== undefined
+            ? { targetMonthlyIncome: new Prisma.Decimal(targetMonthlyIncome.toString()) }
+            : {}),
+          ...(emergencyReserveBalance !== undefined
+            ? {
+                emergencyReserveBalance: new Prisma.Decimal(
+                  emergencyReserveBalance.toString()
+                ),
+              }
+            : {}),
+        },
+      });
     });
 
     const updatedDashboard = await getPortfolioDashboard(context.params.id, {
@@ -154,6 +162,14 @@ export async function DELETE(
   context: { params: { id: string } }
 ) {
   try {
+    const existing = await prisma.portfolio.findUnique({
+      where: { id: context.params.id },
+      select: { id: true },
+    });
+    if (!existing) {
+      return NextResponse.json({ error: 'Carteira não encontrada.' }, { status: 404 });
+    }
+
     const count = await prisma.portfolio.count();
     if (count <= 1) {
       return NextResponse.json(

@@ -9,7 +9,7 @@ import {
   type IrpfDividendInput,
   type MonthlyCategoryResult,
 } from '@/domain/irpf';
-import type { AssetClassType } from '@/lib/domain/types';
+import { toBrazilCalendarDateKey, type AssetClassType } from '@/lib/domain/types';
 
 export const dynamic = 'force-dynamic';
 
@@ -92,14 +92,16 @@ export async function GET(
       return NextResponse.json({ error: 'Carteira não encontrada.' }, { status: 404 });
     }
 
-    // Collect available years from portfolio data + default recent years
+    // Collect available years from portfolio data + default recent years (Brazilian calendar)
     const yearSet = new Set<number>([currentCalendarYear, currentCalendarYear - 1, year]);
     for (const asset of portfolio.assets) {
       for (const tx of asset.transactions) {
-        yearSet.add(tx.date.getUTCFullYear());
+        const key = toBrazilCalendarDateKey(tx.date);
+        if (key) yearSet.add(Number(key.slice(0, 4)));
       }
       for (const div of asset.dividends) {
-        yearSet.add(div.paymentDate.getUTCFullYear());
+        const key = toBrazilCalendarDateKey(div.paymentDate);
+        if (key) yearSet.add(Number(key.slice(0, 4)));
       }
     }
     const availableYears = Array.from(yearSet).sort((a, b) => b - a);

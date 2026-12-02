@@ -3,7 +3,13 @@ import { Prisma } from '@prisma/client';
 import Decimal from 'decimal.js';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
-import { parseFixedIncomeDetails } from '@/lib/domain/types';
+import { safeParseJson } from '@/lib/api-helpers';
+import { validateLedgerChronology } from '@/lib/domain/ledger';
+import {
+  parseDecimalSafe,
+  parseFixedIncomeDetails,
+  parseInputDateToUtcNoon,
+} from '@/lib/domain/types';
 
 const createTransactionSchema = z.object({
   assetId: z.string().min(1),
@@ -45,25 +51,37 @@ export async function GET(request: Request) {
     });
 
     return NextResponse.json(
-      transactions.map((t) => ({
-        id: t.id,
-        assetId: t.assetId,
-        ticker: t.asset.ticker,
-        assetName: t.asset.name,
-        classType: t.asset.classType,
-        type: t.type,
-        date: t.date.toISOString(),
-        quantity: t.quantity.toString(),
-        unitPrice: Number(t.unitPrice),
-        fees: Number(t.fees),
-        irrf: Number(t.irrf),
-        totalValue: new Decimal(t.quantity.toString())
-          .mul(new Decimal(t.unitPrice.toString()))
-          .plus(new Decimal(t.fees.toString()))
-          .toDecimalPlaces(2)
-          .toNumber(),
-        notes: t.notes,
-      }))
+      transactions.map((t) => {
+        const qty = new Decimal(t.quantity.toString());
+        const price = new Decimal(t.unitPrice.toString());
+        const fees = new Decimal(t.fees.toString());
+        const irrf = new Decimal(t.irrf.toString());
+
+        const totalValue =
+          t.type === 'SPLIT'
+            ? 0
+            : t.type === 'SELL'
+              ? Decimal.max(0, qty.mul(price).minus(fees).minus(irrf))
+                  .toDecimalPlaces(2)
+                  .toNumber()
+              : qty.mul(price).plus(fees).toDecimalPlaces(2).toNumber();
+
+        return {
+          id: t.id,
+          assetId: t.assetId,
+          ticker: t.asset.ticker,
+          assetName: t.asset.name,
+          classType: t.asset.classType,
+          type: t.type,
+          date: t.date.toISOString(),
+          quantity: qty.toString(),
+          unitPrice: price.toNumber(),
+          fees: fees.toNumber(),
+          irrf: irrf.toNumber(),
+          totalValue,
+          notes: t.notes,
+        };
+      })
     );
   } catch (error) {
     console.error('GET /api/transactions error:', error);
@@ -76,8 +94,10 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const parsed = createTransactionSchema.safeParse(body);
+    const jsonResult = await safeParseJson(request);
+    if (!jsonResult.ok) return jsonResult.response;
+
+    const parsed = createTransactionSchema.safeParse(jsonResult.data);
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0]?.message ?? 'Dados de transação inválidos.' },
@@ -86,11 +106,24 @@ export async function POST(request: Request) {
     }
 
     const { assetId, type, date, quantity, unitPrice, fees, irrf, notes } = parsed.data;
-    const qtyDec = new Decimal(quantity);
-    const priceDec = new Decimal(unitPrice);
-    const feesDec = new Decimal(fees);
-    const irrfDec = new Decimal(irrf);
+    const qtyDec = parseDecimalSafe(quantity);
+    const priceDec = parseDecimalSafe(unitPrice);
+    const feesDec = parseDecimalSafe(fees);
+    const irrfDec = parseDecimalSafe(irrf);
+    const parsedDate = parseInputDateToUtcNoon(date);
 
+    if (!qtyDec || !priceDec || !feesDec || !irrfDec) {
+      return NextResponse.json(
+        { error: 'Valores numéricos inválidos na transação.' },
+        { status: 400 }
+      );
+    }
+    if (!parsedDate) {
+      return NextResponse.json(
+        { error: 'Data da transação inválida.' },
+        { status: 400 }
+      );
+    }
     if (qtyDec.lte(0)) {
       return NextResponse.json(
         { error: 'A quantidade deve ser maior que zero.' },
@@ -104,46 +137,78 @@ export async function POST(request: Request) {
       );
     }
 
-    const asset = await prisma.asset.findUnique({ where: { id: assetId } });
+    const asset = await prisma.asset.findUnique({
+      where: { id: assetId },
+      include: { transactions: true },
+    });
     if (!asset) {
       return NextResponse.json({ error: 'Ativo não encontrado.' }, { status: 404 });
     }
 
-    const tx = await prisma.transaction.create({
-      data: {
-        assetId,
+    const validation = validateLedgerChronology([
+      ...asset.transactions.map((t) => ({
+        id: t.id,
+        type: t.type,
+        date: t.date,
+        quantity: t.quantity.toString(),
+        unitPrice: t.unitPrice.toString(),
+        fees: t.fees.toString(),
+        createdAt: t.createdAt,
+      })),
+      {
+        id: 'zzz_new_tx',
         type,
-        date: new Date(date),
-        quantity: new Prisma.Decimal(qtyDec.toString()),
-        unitPrice: new Prisma.Decimal(priceDec.toString()),
-        fees: new Prisma.Decimal(feesDec.toString()),
-        irrf: new Prisma.Decimal(irrfDec.toString()),
-        notes: notes || null,
+        date: parsedDate,
+        quantity: qtyDec.toString(),
+        unitPrice: priceDec.toString(),
+        fees: feesDec.toString(),
+        createdAt: new Date(),
       },
-    });
+    ]);
 
-    // If Fixed Income BUY or SELL, also keep fixedIncomeDetails.currentValue synchronized
-    if (asset.classType === 'RENDA_FIXA' && (type === 'BUY' || type === 'SELL')) {
-      const details = parseFixedIncomeDetails(asset.fixedIncomeDetails);
-      if (details) {
-        const delta = qtyDec.mul(priceDec);
-        const currentVal = new Decimal(details.currentValue ?? 0);
-        const nextVal =
-          type === 'BUY'
-            ? currentVal.plus(delta)
-            : Decimal.max(0, currentVal.minus(delta));
-
-        await prisma.asset.update({
-          where: { id: asset.id },
-          data: {
-            fixedIncomeDetails: JSON.stringify({
-              ...details,
-              currentValue: nextVal.toDecimalPlaces(2).toNumber(),
-            }),
-          },
-        });
-      }
+    if (!validation.valid) {
+      return NextResponse.json({ error: validation.error }, { status: 400 });
     }
+
+    const tx = await prisma.$transaction(async (prismaTx) => {
+      const created = await prismaTx.transaction.create({
+        data: {
+          assetId,
+          type,
+          date: parsedDate,
+          quantity: new Prisma.Decimal(qtyDec.toString()),
+          unitPrice: new Prisma.Decimal(priceDec.toString()),
+          fees: new Prisma.Decimal(feesDec.toString()),
+          irrf: new Prisma.Decimal(irrfDec.toString()),
+          notes: notes || null,
+        },
+      });
+
+      // If Fixed Income BUY or SELL, keep fixedIncomeDetails.currentValue synchronized atomically
+      if (asset.classType === 'RENDA_FIXA' && (type === 'BUY' || type === 'SELL')) {
+        const details = parseFixedIncomeDetails(asset.fixedIncomeDetails);
+        if (details) {
+          const delta = qtyDec.mul(priceDec);
+          const currentVal = new Decimal(details.currentValue ?? 0);
+          const nextVal =
+            type === 'BUY'
+              ? currentVal.plus(delta)
+              : Decimal.max(0, currentVal.minus(delta));
+
+          await prismaTx.asset.update({
+            where: { id: asset.id },
+            data: {
+              fixedIncomeDetails: JSON.stringify({
+                ...details,
+                currentValue: nextVal.toDecimalPlaces(2).toNumber(),
+              }),
+            },
+          });
+        }
+      }
+
+      return created;
+    });
 
     return NextResponse.json(
       {
@@ -151,7 +216,7 @@ export async function POST(request: Request) {
         assetId: tx.assetId,
         type: tx.type,
         date: tx.date.toISOString(),
-        quantity: tx.quantity.toString(),
+        quantity: new Decimal(tx.quantity.toString()).toString(),
         unitPrice: Number(tx.unitPrice),
         fees: Number(tx.fees),
       },

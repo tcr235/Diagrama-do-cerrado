@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
+import { safeParseJson } from '@/lib/api-helpers';
 import { parseFixedIncomeDetails } from '@/lib/domain/types';
 
 const updateAssetSchema = z.object({
@@ -104,8 +105,10 @@ export async function PATCH(
   context: { params: { id: string } }
 ) {
   try {
-    const body = await request.json();
-    const parsed = updateAssetSchema.safeParse(body);
+    const jsonResult = await safeParseJson(request);
+    if (!jsonResult.ok) return jsonResult.response;
+
+    const parsed = updateAssetSchema.safeParse(jsonResult.data);
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' },
@@ -193,6 +196,13 @@ export async function DELETE(
   context: { params: { id: string } }
 ) {
   try {
+    const existing = await prisma.asset.findUnique({
+      where: { id: context.params.id },
+      select: { id: true },
+    });
+    if (!existing) {
+      return NextResponse.json({ error: 'Ativo não encontrado.' }, { status: 404 });
+    }
     await prisma.asset.delete({ where: { id: context.params.id } });
     return NextResponse.json({ deleted: true });
   } catch (error) {
