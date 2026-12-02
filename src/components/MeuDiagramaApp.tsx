@@ -147,6 +147,7 @@ export function MeuDiagramaApp({
         setPortfolios(nextList);
         if (nextList[0]) {
           await loadPortfolioDashboard(nextList[0].id);
+          setScoringAssetId(null);
           setActiveTab('dashboard');
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }
@@ -264,6 +265,7 @@ export function MeuDiagramaApp({
                   {new Date(dashboard.lastQuoteSyncAt).toLocaleTimeString('pt-BR', {
                     hour: '2-digit',
                     minute: '2-digit',
+                    timeZone: 'America/Sao_Paulo',
                   })}
                 </span>
               )}
@@ -447,6 +449,7 @@ export function MeuDiagramaApp({
         onCreated={async (newId) => {
           await refreshPortfoliosList();
           await loadPortfolioDashboard(newId);
+          setScoringAssetId(null);
           setActiveTab('dashboard');
           showToast('Carteira criada com sucesso.');
         }}

@@ -360,6 +360,7 @@ export function DashboardTab({
                               ? ` · ${new Date(asset.quoteUpdatedAt).toLocaleTimeString('pt-BR', {
                                   hour: '2-digit',
                                   minute: '2-digit',
+                                  timeZone: 'America/Sao_Paulo',
                                 })}`
                               : ''}
                           </div>

@@ -22,6 +22,7 @@ import {
   ASSET_CLASS_META,
   formatBRL,
   formatPercent,
+  todayBrazilIso,
   type DividendType,
   type PortfolioDashboardDTO,
 } from '@/lib/domain/types';
@@ -81,9 +82,7 @@ export function PassiveIncomeTab({
 
   // New dividend form
   const [assetId, setAssetId] = useState(dashboard.assets[0]?.id ?? '');
-  const [paymentDate, setPaymentDate] = useState(
-    new Date().toISOString().slice(0, 10)
-  );
+  const [paymentDate, setPaymentDate] = useState(() => todayBrazilIso());
   const [divType, setDivType] = useState<DividendType>('DIVIDENDO');
   const [netAmount, setNetAmount] = useState('');
   const [notes, setNotes] = useState('');

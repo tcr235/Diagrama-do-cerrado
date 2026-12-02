@@ -74,13 +74,17 @@ export function AssetsScoringTab({
   useEffect(() => {
     if (initialAssetId) {
       setSelectedAssetId(initialAssetId);
-    } else if (
+    }
+  }, [initialAssetId]);
+
+  useEffect(() => {
+    if (
       !selectedAssetId ||
       !dashboard.assets.some((a) => a.id === selectedAssetId)
     ) {
       setSelectedAssetId(dashboard.assets[0]?.id ?? null);
     }
-  }, [initialAssetId, dashboard.assets, selectedAssetId]);
+  }, [dashboard.assets, selectedAssetId]);
 
   const loadAssetDetail = async (id: string) => {
     setLoadingDetail(true);

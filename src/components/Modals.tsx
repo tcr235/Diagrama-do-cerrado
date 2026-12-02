@@ -15,6 +15,8 @@ import {
   ASSET_CLASS_META,
   formatBRL,
   formatPercent,
+  parseDecimalSafe,
+  todayBrazilIso,
   type AssetClassType,
   type EnrichedAssetDTO,
   type FixedIncomeIndexer,
@@ -309,9 +311,7 @@ export function AssetFormModal({
   const [indexer, setIndexer] = useState<FixedIncomeIndexer>('CDI');
   const [contractedRate, setContractedRate] = useState('110');
   const [maturityDate, setMaturityDate] = useState('');
-  const [applicationDate, setApplicationDate] = useState(
-    new Date().toISOString().slice(0, 10)
-  );
+  const [applicationDate, setApplicationDate] = useState(() => todayBrazilIso());
   const [fiCurrentValue, setFiCurrentValue] = useState('');
 
   // Market lookup state (Ações / FIIs / Cripto / Internacional)
@@ -325,7 +325,7 @@ export function AssetFormModal({
   // Optional initial buy transaction when creating
   const [initQty, setInitQty] = useState('');
   const [initUnitPrice, setInitUnitPrice] = useState('');
-  const [initDate, setInitDate] = useState(new Date().toISOString().slice(0, 10));
+  const [initDate, setInitDate] = useState(() => todayBrazilIso());
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -402,11 +402,11 @@ export function AssetFormModal({
       setIndexer('CDI');
       setContractedRate('110');
       setMaturityDate('');
-      setApplicationDate(new Date().toISOString().slice(0, 10));
+      setApplicationDate(todayBrazilIso());
       setFiCurrentValue('');
       setInitQty('');
       setInitUnitPrice('');
-      setInitDate(new Date().toISOString().slice(0, 10));
+      setInitDate(todayBrazilIso());
       setPreview(null);
     }
   }, [open, editingAsset]);
@@ -639,13 +639,15 @@ export function AssetFormModal({
             };
           }
         } else {
-          const q = parseFloat(initQty.replace(',', '.'));
-          const p = parseFloat(initUnitPrice.replace(',', '.'));
-          if (Number.isFinite(q) && q > 0 && Number.isFinite(p) && p >= 0) {
+          const qStr = initQty.trim().replace(',', '.');
+          const pStr = initUnitPrice.trim().replace(',', '.');
+          const qDec = parseDecimalSafe(qStr);
+          const pDec = parseDecimalSafe(pStr);
+          if (qDec && qDec.gt(0) && pDec && pDec.gte(0)) {
             initialTransaction = {
-              quantity: q,
-              unitPrice: p,
-              fees: 0,
+              quantity: qDec.toString(),
+              unitPrice: pDec.toString(),
+              fees: '0',
               date: initDate,
               notes: 'Posição inicial',
             };
@@ -1339,7 +1341,7 @@ export function TransactionModal({
 }: TransactionModalProps) {
   const [assetId, setAssetId] = useState('');
   const [type, setType] = useState<TransactionType>('BUY');
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [date, setDate] = useState(() => todayBrazilIso());
   const [quantity, setQuantity] = useState('1');
   const [unitPrice, setUnitPrice] = useState('');
   const [fees, setFees] = useState('0');
@@ -1351,7 +1353,7 @@ export function TransactionModal({
   useEffect(() => {
     if (!open) return;
     setError(null);
-    setDate(new Date().toISOString().slice(0, 10));
+    setDate(todayBrazilIso());
     setFees('0');
     setIrrf('0');
     if (preset) {

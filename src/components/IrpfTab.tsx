@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import Decimal from 'decimal.js';
 import {
   AlertCircle,
   AlertTriangle,
@@ -228,7 +229,7 @@ function csvEscape(value: string | number | null | undefined): string {
   return str;
 }
 
-function buildIrpfCsv(report: IrpfReportDTO): string {
+export function buildIrpfCsv(report: IrpfReportDTO): string {
   const lines: string[] = [];
   const y = report.year;
   const py = report.prevYear;
@@ -294,6 +295,40 @@ function buildIrpfCsv(report: IrpfReportDTO): string {
   appendMonthly('FIIs', report.capitalGains.fiis);
   appendMonthly('Cripto Nacional', report.capitalGains.criptoNacional);
   lines.push('');
+
+  if (report.capitalGains.foreignCryptoAnnual.sales.length > 0) {
+    lines.push('=== 2B. CRIPTO EXTERIOR - LEI 14.754/2023 (APURACAO ANUAL DAA 15%) ===');
+    lines.push('Data;Ticker;Quantidade;Preco Unitario (R$);Custo Medio (R$);Volume Bruto (R$);Lucro/Prejuizo (R$)');
+    for (const s of report.capitalGains.foreignCryptoAnnual.sales) {
+      lines.push(
+        [
+          s.date,
+          s.ticker,
+          s.quantity,
+          s.unitPrice.toFixed(4).replace('.', ','),
+          s.averagePriceAtSale.toFixed(4).replace('.', ','),
+          s.grossProceeds.toFixed(2).replace('.', ','),
+          s.netResult.toFixed(2).replace('.', ','),
+        ]
+          .map(csvEscape)
+          .join(';')
+      );
+    }
+    lines.push(
+      [
+        'TOTAL EXTERIOR',
+        '',
+        '',
+        '',
+        '',
+        report.capitalGains.foreignCryptoAnnual.grossSalesVolume.toFixed(2).replace('.', ','),
+        `${report.capitalGains.foreignCryptoAnnual.netAnnualResult.toFixed(2).replace('.', ',')} (Imposto est. 15%: R$ ${report.capitalGains.foreignCryptoAnnual.estimatedAnnualTax15Pct.toFixed(2).replace('.', ',')})`,
+      ]
+        .map(csvEscape)
+        .join(';')
+    );
+    lines.push('');
+  }
 
   // 3. Proventos Anuais
   lines.push('=== 3. RENDIMENTOS ISENTOS E NAO TRIBUTAVEIS ===');
@@ -470,13 +505,16 @@ export function IrpfTab({
       const existing = map.get(key);
       if (existing) {
         existing.items.push(item);
-        existing.subtotalCurr += item.situationCurrentYear;
+        existing.subtotalCurr = new Decimal(existing.subtotalCurr)
+          .plus(item.situationCurrentYear)
+          .toDecimalPlaces(2)
+          .toNumber();
       } else {
         map.set(key, {
           key,
           rfb: item.rfb,
           items: [item],
-          subtotalCurr: item.situationCurrentYear,
+          subtotalCurr: new Decimal(item.situationCurrentYear).toDecimalPlaces(2).toNumber(),
         });
       }
     }
