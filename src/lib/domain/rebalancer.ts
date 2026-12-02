@@ -210,20 +210,23 @@ export function simulateContribution(params: {
         ? plan.allocatedBudget.mul(draft.deficit).div(totalAssetDeficit)
         : plan.allocatedBudget.mul(draft.weight);
 
-      if (suggestedAmount.lt('0.01')) continue;
+      if (suggestedAmount.lt('0.01')) {
+        totalLeftoverChange = totalLeftoverChange.plus(suggestedAmount);
+        continue;
+      }
 
       const price = new Decimal(draft.asset.currentPrice || 0);
       let suggestedQuantity: Decimal | null = null;
       let estimatedCryptoQuantity: Decimal | null = null;
-      let actualPurchaseValue = suggestedAmount;
-      let leftoverChange = new Decimal(0);
+      let actualPurchaseValue = suggestedAmount.toDecimalPlaces(2, Decimal.ROUND_DOWN);
+      let leftoverChange = suggestedAmount.minus(actualPurchaseValue);
       let note: string | undefined;
 
       if (meta.integerSharesOnly) {
         if (price.gt(0)) {
           suggestedQuantity = suggestedAmount.div(price).floor();
-          actualPurchaseValue = suggestedQuantity.mul(price);
-          leftoverChange = suggestedAmount.minus(actualPurchaseValue);
+          actualPurchaseValue = suggestedQuantity.mul(price).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+          leftoverChange = Decimal.max(0, suggestedAmount.minus(actualPurchaseValue));
           if (suggestedQuantity.eq(0)) {
             note = `Valor sugerido menor que 1 cota (${price.toFixed(2)}). Acumular no troco.`;
           }
@@ -234,7 +237,7 @@ export function simulateContribution(params: {
           note = 'Cotação indisponível — informe o preço manual para calcular cotas.';
         }
       } else if (plan.classType === 'CRIPTO' && price.gt(0)) {
-        estimatedCryptoQuantity = suggestedAmount.div(price).toDecimalPlaces(8);
+        estimatedCryptoQuantity = actualPurchaseValue.div(price).toDecimalPlaces(8, Decimal.ROUND_DOWN);
       }
 
       totalAllocatedToOrders = totalAllocatedToOrders.plus(actualPurchaseValue);
@@ -260,6 +263,19 @@ export function simulateContribution(params: {
       });
     }
   }
+
+  // Ensure exact cent conservation even if targets sum to 0% or rounding dust occurred
+  const totalBudgetAllocatedAcrossClasses = classPlans.reduce(
+    (acc, p) => acc.plus(p.allocatedBudget),
+    new Decimal(0)
+  );
+  if (contribution.gt(totalBudgetAllocatedAcrossClasses)) {
+    totalLeftoverChange = totalLeftoverChange.plus(
+      contribution.minus(totalBudgetAllocatedAcrossClasses)
+    );
+  }
+  totalAllocatedToOrders = totalAllocatedToOrders.toDecimalPlaces(2);
+  totalLeftoverChange = contribution.minus(totalAllocatedToOrders).toDecimalPlaces(2);
 
   // Sort suggestions by largest actual purchase value (then suggestedAmount) descending
   suggestions.sort((a, b) => {

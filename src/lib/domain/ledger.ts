@@ -1,7 +1,8 @@
 import Decimal from 'decimal.js';
-import type { TransactionType } from './types';
+import { toBrazilCalendarDateKey, type TransactionType } from './types';
 
 export interface LedgerTransactionInput {
+  id?: string;
   type: TransactionType | string;
   date: Date | string;
   quantity: Decimal.Value;
@@ -15,6 +16,82 @@ export interface LedgerPosition {
   averagePrice: Decimal;
   totalInvested: Decimal;
   firstBuyDate: Date | null;
+}
+
+const INTRA_DAY_TYPE_PRIORITY: Record<string, number> = {
+  BUY: 1,
+  BONUS: 2,
+  SPLIT: 3,
+  SELL: 4,
+};
+
+/**
+ * Deterministic chronological ordering for ledger transactions:
+ * 1. Brazilian calendar date (YYYY-MM-DD)
+ * 2. Intra-day operation priority (BUY -> BONUS -> SPLIT -> SELL) so same-day buys precede sales
+ * 3. createdAt ascending
+ * 4. id ascending
+ */
+export function compareTransactionsChronologically(
+  a: LedgerTransactionInput,
+  b: LedgerTransactionInput
+): number {
+  const dateA = toBrazilCalendarDateKey(a.date);
+  const dateB = toBrazilCalendarDateKey(b.date);
+  const dateDiff = dateA.localeCompare(dateB);
+  if (dateDiff !== 0) return dateDiff;
+
+  const prioA = INTRA_DAY_TYPE_PRIORITY[a.type] ?? 5;
+  const prioB = INTRA_DAY_TYPE_PRIORITY[b.type] ?? 5;
+  if (prioA !== prioB) return prioA - prioB;
+
+  const createdA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+  const createdB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+  if (createdA !== createdB) return createdA - createdB;
+
+  return (a.id ?? '').localeCompare(b.id ?? '');
+}
+
+/**
+ * Validates that no SELL transaction exceeds available running quantity at any point in time.
+ */
+export function validateLedgerChronology(
+  transactions: LedgerTransactionInput[]
+): { valid: true } | { valid: false; error: string } {
+  const ordered = [...transactions].sort(compareTransactionsChronologically);
+  let quantity = new Decimal(0);
+
+  for (const tx of ordered) {
+    const txQty = new Decimal(tx.quantity || 0);
+    if (txQty.lte(0)) {
+      return { valid: false, error: 'A quantidade da transação deve ser maior que zero.' };
+    }
+
+    switch (tx.type) {
+      case 'BUY':
+      case 'BONUS':
+        quantity = quantity.plus(txQty);
+        break;
+      case 'SPLIT':
+        if (quantity.gt(0)) {
+          quantity = quantity.mul(txQty);
+        }
+        break;
+      case 'SELL':
+        if (txQty.gt(quantity)) {
+          return {
+            valid: false,
+            error: `Saldo insuficiente na data ${toBrazilCalendarDateKey(tx.date)}: tentativa de vender ${txQty.toString()} com saldo disponível de ${quantity.toString()}.`,
+          };
+        }
+        quantity = quantity.minus(txQty);
+        break;
+      default:
+        break;
+    }
+  }
+
+  return { valid: true };
 }
 
 /**
@@ -36,13 +113,7 @@ export function calculateLedgerPosition(
     };
   }
 
-  const ordered = [...transactions].sort((a, b) => {
-    const dateDiff = new Date(a.date).getTime() - new Date(b.date).getTime();
-    if (dateDiff !== 0) return dateDiff;
-    const createdA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-    const createdB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-    return createdA - createdB;
-  });
+  const ordered = [...transactions].sort(compareTransactionsChronologically);
 
   let quantity = new Decimal(0);
   let averagePrice = new Decimal(0);
@@ -56,7 +127,9 @@ export function calculateLedgerPosition(
     switch (tx.type) {
       case 'BUY': {
         if (txQty.lte(0)) break;
-        if (!firstBuyDate) {
+        if (quantity.lte(0)) {
+          firstBuyDate = new Date(tx.date);
+        } else if (!firstBuyDate) {
           firstBuyDate = new Date(tx.date);
         }
         const currentCost = quantity.mul(averagePrice);

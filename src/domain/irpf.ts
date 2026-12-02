@@ -1,9 +1,13 @@
 import Decimal from 'decimal.js';
-import { calculateLedgerPosition } from '@/lib/domain/ledger';
+import {
+  calculateLedgerPosition,
+  compareTransactionsChronologically,
+} from '@/lib/domain/ledger';
 import {
   formatBRL,
   formatQuantity,
   parseFixedIncomeDetails,
+  toBrazilCalendarDateKey,
   type AssetClassType,
   type DividendType,
   type TransactionType,
@@ -243,14 +247,7 @@ const BR_FIXED_HOLIDAYS = new Set([
 ]);
 
 export function toIsoDateKey(d: Date | string): string {
-  if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}/.test(d)) {
-    return d.slice(0, 10);
-  }
-  const dt = d instanceof Date ? d : new Date(d);
-  const y = dt.getUTCFullYear();
-  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(dt.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return toBrazilCalendarDateKey(d);
 }
 
 /**
@@ -581,16 +578,13 @@ function extractSalesInYear(assets: IrpfAssetInput[], year: number): IrpfSaleDet
   const allSales: IrpfSaleDetail[] = [];
 
   for (const asset of assets) {
-    // Only consider transactions up to end of target year, ordered chronologically
+    // Only consider transactions up to end of target year, ordered deterministically (BUY before SELL same day)
     const ordered = [...asset.transactions]
-      .filter((t) => toIsoDateKey(t.date) <= yearEnd)
-      .sort((a, b) => {
-        const dDiff = toIsoDateKey(a.date).localeCompare(toIsoDateKey(b.date));
-        if (dDiff !== 0) return dDiff;
-        const cA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-        const cB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-        return cA - cB;
-      });
+      .filter((t) => {
+        const key = toIsoDateKey(t.date);
+        return key !== '' && key <= yearEnd;
+      })
+      .sort(compareTransactionsChronologically);
 
     let qty = new Decimal(0);
     let avgPrice = new Decimal(0);
@@ -704,8 +698,8 @@ export function calculateMonthlyCapitalGains(
   let runningLossAcoes = initialCarryoverAcoes;
   let runningLossFiis = initialCarryoverFiis;
 
-  let carryDarfAcoes = new Decimal(0);
-  let carryDarfFiis = new Decimal(0);
+  let carry6015Acoes = new Decimal(0);
+  let carry6015Fiis = new Decimal(0);
   let carryDarfCripto = new Decimal(0);
 
   const acoesRows: MonthlyCategoryResult[] = [];
@@ -723,7 +717,7 @@ export function calculateMonthlyCapitalGains(
   for (let month = 1; month <= 12; month++) {
     const due = getDarfDueDate(year, month);
 
-    /* ---- 1. AÇÕES NACIONAIS (SWING TRADE) ---- */
+    /* ---- 1. AÇÕES NACIONAIS (SWING TRADE — 15%, isenção <= R$ 20k/mês) ---- */
     const acoesSales = allSales.filter(
       (s) => s.classType === 'ACOES_NACIONAIS' && getMonthNumber(s.date) === month
     );
@@ -741,81 +735,46 @@ export function calculateMonthlyCapitalGains(
     );
     totalB3GrossSalesYear = totalB3GrossSalesYear.plus(acoesGross);
 
-    {
-      let exemptProfit = new Decimal(0);
-      let lossCompensated = new Decimal(0);
-      let taxableProfit = new Decimal(0);
-      let grossTax = new Decimal(0);
-      let irrfDeducted = new Decimal(0);
-      let monthDarfComputed = new Decimal(0);
-      const carryIn = carryDarfAcoes;
-      let darfPayable = new Decimal(0);
-      let status: MonthlyTaxStatus = 'NO_SALES';
+    let acoesExemptProfit = new Decimal(0);
+    let acoesLossCompensated = new Decimal(0);
+    let acoesTaxableProfit = new Decimal(0);
+    let acoesGrossTax = new Decimal(0);
+    let acoesIrrfDeducted = new Decimal(0);
+    let acoesMonthDarfComputed = new Decimal(0);
+    let acoesStatus: MonthlyTaxStatus = 'NO_SALES';
 
-      if (acoesSales.length > 0) {
-        if (acoesNet.lt(0)) {
-          runningLossAcoes = runningLossAcoes.plus(acoesNet.abs());
-          status = 'LOSS';
-        } else if (acoesNet.eq(0)) {
-          status = acoesGross.lte(ACOES_MONTHLY_EXEMPTION_LIMIT) ? 'EXEMPT' : 'NO_SALES';
-        } else if (acoesGross.lte(ACOES_MONTHLY_EXEMPTION_LIMIT)) {
-          // Exempt profit: does NOT generate DARF and does NOT consume accumulated loss!
-          exemptProfit = acoesNet;
-          totalExemptProfitAcoes = totalExemptProfitAcoes.plus(exemptProfit);
-          status = 'EXEMPT';
+    if (acoesSales.length > 0) {
+      if (acoesNet.lt(0)) {
+        runningLossAcoes = runningLossAcoes.plus(acoesNet.abs());
+        acoesStatus = 'LOSS';
+      } else if (acoesNet.eq(0)) {
+        acoesStatus = acoesGross.lte(ACOES_MONTHLY_EXEMPTION_LIMIT) ? 'EXEMPT' : 'NO_SALES';
+      } else if (acoesGross.lte(ACOES_MONTHLY_EXEMPTION_LIMIT)) {
+        // Exempt profit: does NOT generate DARF and does NOT consume accumulated loss!
+        acoesExemptProfit = acoesNet;
+        totalExemptProfitAcoes = totalExemptProfitAcoes.plus(acoesExemptProfit);
+        acoesStatus = 'EXEMPT';
+      } else {
+        // Taxable month (> R$ 20k)
+        hasAnyTaxableOperation = true;
+        acoesLossCompensated = Decimal.min(runningLossAcoes, acoesNet);
+        runningLossAcoes = runningLossAcoes.minus(acoesLossCompensated);
+        acoesTaxableProfit = acoesNet.minus(acoesLossCompensated);
+
+        if (acoesTaxableProfit.lte(0)) {
+          acoesStatus = 'COMPENSATED_BY_LOSS';
         } else {
-          // Taxable month (> R$ 20k)
-          hasAnyTaxableOperation = true;
-          lossCompensated = Decimal.min(runningLossAcoes, acoesNet);
-          runningLossAcoes = runningLossAcoes.minus(lossCompensated);
-          taxableProfit = acoesNet.minus(lossCompensated);
-
-          if (taxableProfit.lte(0)) {
-            status = 'COMPENSATED_BY_LOSS';
-          } else {
-            grossTax = taxableProfit.mul(ACOES_TAX_RATE).toDecimalPlaces(2);
-            irrfDeducted = Decimal.min(grossTax, acoesIrrf);
-            monthDarfComputed = Decimal.max(0, grossTax.minus(irrfDeducted)).toDecimalPlaces(2);
-
-            const combinedDarf = carryIn.plus(monthDarfComputed);
-            if (combinedDarf.gt(0) && combinedDarf.lt(MIN_DARF_VALUE)) {
-              carryDarfAcoes = combinedDarf;
-              status = 'ACCUMULATED_UNDER_10';
-            } else if (combinedDarf.gte(MIN_DARF_VALUE)) {
-              darfPayable = combinedDarf;
-              carryDarfAcoes = new Decimal(0);
-              totalDarfAcoes = totalDarfAcoes.plus(darfPayable);
-              status = 'DARF_TO_PAY';
-            } else {
-              status = 'COMPENSATED_BY_LOSS';
-            }
+          acoesGrossTax = acoesTaxableProfit.mul(ACOES_TAX_RATE).toDecimalPlaces(2);
+          acoesIrrfDeducted = Decimal.min(acoesGrossTax, acoesIrrf);
+          acoesMonthDarfComputed = Decimal.max(
+            0,
+            acoesGrossTax.minus(acoesIrrfDeducted)
+          ).toDecimalPlaces(2);
+          if (acoesMonthDarfComputed.lte(0)) {
+            acoesStatus = 'COMPENSATED_BY_LOSS';
           }
         }
       }
-
-      acoesRows.push({
-        month,
-        year,
-        category: 'ACOES_SWING',
-        grossSalesVolume: acoesGross.toDecimalPlaces(2),
-        netResult: acoesNet.toDecimalPlaces(2),
-        exemptProfit: exemptProfit.toDecimalPlaces(2),
-        lossCompensated: lossCompensated.toDecimalPlaces(2),
-        remainingLossBalance: runningLossAcoes.toDecimalPlaces(2),
-        taxableProfit: taxableProfit.toDecimalPlaces(2),
-        taxRate: ACOES_TAX_RATE,
-        grossTax: grossTax.toDecimalPlaces(2),
-        irrfDeducted: irrfDeducted.toDecimalPlaces(2),
-        monthDarfComputed,
-        accumulatedDarfCarryIn: carryIn,
-        darfPayable,
-        accumulatedDarfCarryOut: carryDarfAcoes,
-        darfCode: '6015',
-        dueDate: due.br,
-        dueDateIso: due.iso,
-        status,
-        sales: acoesSales,
-      });
     }
 
     /* ---- 2. FUNDOS IMOBILIÁRIOS (FIIs — 20%, SEM ISENÇÃO) ---- */
@@ -836,73 +795,123 @@ export function calculateMonthlyCapitalGains(
     );
     totalB3GrossSalesYear = totalB3GrossSalesYear.plus(fiisGross);
 
-    {
-      let lossCompensated = new Decimal(0);
-      let taxableProfit = new Decimal(0);
-      let grossTax = new Decimal(0);
-      let irrfDeducted = new Decimal(0);
-      let monthDarfComputed = new Decimal(0);
-      const carryIn = carryDarfFiis;
-      let darfPayable = new Decimal(0);
-      let status: MonthlyTaxStatus = 'NO_SALES';
+    let fiisLossCompensated = new Decimal(0);
+    let fiisTaxableProfit = new Decimal(0);
+    let fiisGrossTax = new Decimal(0);
+    let fiisIrrfDeducted = new Decimal(0);
+    let fiisMonthDarfComputed = new Decimal(0);
+    let fiisStatus: MonthlyTaxStatus = 'NO_SALES';
 
-      if (fiisSales.length > 0) {
-        if (fiisNet.lt(0)) {
-          runningLossFiis = runningLossFiis.plus(fiisNet.abs());
-          status = 'LOSS';
-        } else if (fiisNet.gt(0)) {
-          hasAnyTaxableOperation = true;
-          lossCompensated = Decimal.min(runningLossFiis, fiisNet);
-          runningLossFiis = runningLossFiis.minus(lossCompensated);
-          taxableProfit = fiisNet.minus(lossCompensated);
+    if (fiisSales.length > 0) {
+      if (fiisNet.lt(0)) {
+        runningLossFiis = runningLossFiis.plus(fiisNet.abs());
+        fiisStatus = 'LOSS';
+      } else if (fiisNet.gt(0)) {
+        hasAnyTaxableOperation = true;
+        fiisLossCompensated = Decimal.min(runningLossFiis, fiisNet);
+        runningLossFiis = runningLossFiis.minus(fiisLossCompensated);
+        fiisTaxableProfit = fiisNet.minus(fiisLossCompensated);
 
-          if (taxableProfit.lte(0)) {
-            status = 'COMPENSATED_BY_LOSS';
-          } else {
-            grossTax = taxableProfit.mul(FIIS_TAX_RATE).toDecimalPlaces(2);
-            irrfDeducted = Decimal.min(grossTax, fiisIrrf);
-            monthDarfComputed = Decimal.max(0, grossTax.minus(irrfDeducted)).toDecimalPlaces(2);
-
-            const combinedDarf = carryIn.plus(monthDarfComputed);
-            if (combinedDarf.gt(0) && combinedDarf.lt(MIN_DARF_VALUE)) {
-              carryDarfFiis = combinedDarf;
-              status = 'ACCUMULATED_UNDER_10';
-            } else if (combinedDarf.gte(MIN_DARF_VALUE)) {
-              darfPayable = combinedDarf;
-              carryDarfFiis = new Decimal(0);
-              totalDarfFiis = totalDarfFiis.plus(darfPayable);
-              status = 'DARF_TO_PAY';
-            } else {
-              status = 'COMPENSATED_BY_LOSS';
-            }
+        if (fiisTaxableProfit.lte(0)) {
+          fiisStatus = 'COMPENSATED_BY_LOSS';
+        } else {
+          fiisGrossTax = fiisTaxableProfit.mul(FIIS_TAX_RATE).toDecimalPlaces(2);
+          fiisIrrfDeducted = Decimal.min(fiisGrossTax, fiisIrrf);
+          fiisMonthDarfComputed = Decimal.max(
+            0,
+            fiisGrossTax.minus(fiisIrrfDeducted)
+          ).toDecimalPlaces(2);
+          if (fiisMonthDarfComputed.lte(0)) {
+            fiisStatus = 'COMPENSATED_BY_LOSS';
           }
         }
       }
-
-      fiisRows.push({
-        month,
-        year,
-        category: 'FIIS',
-        grossSalesVolume: fiisGross.toDecimalPlaces(2),
-        netResult: fiisNet.toDecimalPlaces(2),
-        exemptProfit: new Decimal(0),
-        lossCompensated: lossCompensated.toDecimalPlaces(2),
-        remainingLossBalance: runningLossFiis.toDecimalPlaces(2),
-        taxableProfit: taxableProfit.toDecimalPlaces(2),
-        taxRate: FIIS_TAX_RATE,
-        grossTax: grossTax.toDecimalPlaces(2),
-        irrfDeducted: irrfDeducted.toDecimalPlaces(2),
-        monthDarfComputed,
-        accumulatedDarfCarryIn: carryIn,
-        darfPayable,
-        accumulatedDarfCarryOut: carryDarfFiis,
-        darfCode: '6015',
-        dueDate: due.br,
-        dueDateIso: due.iso,
-        status,
-        sales: fiisSales,
-      });
     }
+
+    /* ---- COORDENAÇÃO DARF 6015 (< R$ 10,00 acumulado entre Ações e FIIs; potes de prejuízo 100% isolados) ---- */
+    const acoesCarryIn = carry6015Acoes;
+    const fiisCarryIn = carry6015Fiis;
+    const pendingAcoes = acoesCarryIn.plus(acoesMonthDarfComputed);
+    const pendingFiis = fiisCarryIn.plus(fiisMonthDarfComputed);
+    const combined6015 = pendingAcoes.plus(pendingFiis);
+
+    let acoesDarfPayable = new Decimal(0);
+    let fiisDarfPayable = new Decimal(0);
+
+    if (combined6015.gte(MIN_DARF_VALUE)) {
+      if (pendingAcoes.gt(0)) {
+        acoesDarfPayable = pendingAcoes;
+        totalDarfAcoes = totalDarfAcoes.plus(acoesDarfPayable);
+        acoesStatus = 'DARF_TO_PAY';
+      }
+      if (pendingFiis.gt(0)) {
+        fiisDarfPayable = pendingFiis;
+        totalDarfFiis = totalDarfFiis.plus(fiisDarfPayable);
+        fiisStatus = 'DARF_TO_PAY';
+      }
+      carry6015Acoes = new Decimal(0);
+      carry6015Fiis = new Decimal(0);
+    } else if (combined6015.gt(0)) {
+      carry6015Acoes = pendingAcoes;
+      carry6015Fiis = pendingFiis;
+      if (acoesMonthDarfComputed.gt(0)) {
+        acoesStatus = 'ACCUMULATED_UNDER_10';
+      }
+      if (fiisMonthDarfComputed.gt(0)) {
+        fiisStatus = 'ACCUMULATED_UNDER_10';
+      }
+    } else {
+      carry6015Acoes = new Decimal(0);
+      carry6015Fiis = new Decimal(0);
+    }
+
+    acoesRows.push({
+      month,
+      year,
+      category: 'ACOES_SWING',
+      grossSalesVolume: acoesGross.toDecimalPlaces(2),
+      netResult: acoesNet.toDecimalPlaces(2),
+      exemptProfit: acoesExemptProfit.toDecimalPlaces(2),
+      lossCompensated: acoesLossCompensated.toDecimalPlaces(2),
+      remainingLossBalance: runningLossAcoes.toDecimalPlaces(2),
+      taxableProfit: acoesTaxableProfit.toDecimalPlaces(2),
+      taxRate: ACOES_TAX_RATE,
+      grossTax: acoesGrossTax.toDecimalPlaces(2),
+      irrfDeducted: acoesIrrfDeducted.toDecimalPlaces(2),
+      monthDarfComputed: acoesMonthDarfComputed,
+      accumulatedDarfCarryIn: acoesCarryIn,
+      darfPayable: acoesDarfPayable,
+      accumulatedDarfCarryOut: carry6015Acoes,
+      darfCode: '6015',
+      dueDate: due.br,
+      dueDateIso: due.iso,
+      status: acoesStatus,
+      sales: acoesSales,
+    });
+
+    fiisRows.push({
+      month,
+      year,
+      category: 'FIIS',
+      grossSalesVolume: fiisGross.toDecimalPlaces(2),
+      netResult: fiisNet.toDecimalPlaces(2),
+      exemptProfit: new Decimal(0),
+      lossCompensated: fiisLossCompensated.toDecimalPlaces(2),
+      remainingLossBalance: runningLossFiis.toDecimalPlaces(2),
+      taxableProfit: fiisTaxableProfit.toDecimalPlaces(2),
+      taxRate: FIIS_TAX_RATE,
+      grossTax: fiisGrossTax.toDecimalPlaces(2),
+      irrfDeducted: fiisIrrfDeducted.toDecimalPlaces(2),
+      monthDarfComputed: fiisMonthDarfComputed,
+      accumulatedDarfCarryIn: fiisCarryIn,
+      darfPayable: fiisDarfPayable,
+      accumulatedDarfCarryOut: carry6015Fiis,
+      darfCode: '6015',
+      dueDate: due.br,
+      dueDateIso: due.iso,
+      status: fiisStatus,
+      sales: fiisSales,
+    });
 
     /* ---- 3. CRIPTOMOEDAS — CORRETORA NACIONAL (<= R$ 35k ISENTO, DARF 4600) ---- */
     const cryptoNatSales = allSales.filter(
@@ -1007,8 +1016,8 @@ export function calculateMonthlyCapitalGains(
   }
 
   const totalDarfYear = totalDarfAcoes.plus(totalDarfFiis).plus(totalDarfCripto);
-  const pendingDarfUnder10CarryOut = carryDarfAcoes
-    .plus(carryDarfFiis)
+  const pendingDarfUnder10CarryOut = carry6015Acoes
+    .plus(carry6015Fiis)
     .plus(carryDarfCripto);
 
   return {

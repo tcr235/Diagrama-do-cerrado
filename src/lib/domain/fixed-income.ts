@@ -1,5 +1,5 @@
 import Decimal from 'decimal.js';
-import type { FixedIncomeDetails } from './types';
+import { toBrazilCalendarDateKey, type FixedIncomeDetails } from './types';
 
 export interface MacroRates {
   /** Annual CDI as decimal fraction (e.g. 0.1325 for 13.25% a.a.) */
@@ -107,15 +107,19 @@ export function estimateFixedIncomeReturn(params: {
   }
 
   const refDate = params.referenceDate ?? new Date();
-  const appDateStr = params.details.applicationDate;
-  const appDate = appDateStr
-    ? new Date(appDateStr)
-    : params.fallbackApplicationDate ?? null;
+  const appDateSource = params.details.applicationDate || params.fallbackApplicationDate || null;
 
   let holdingDays = 721; // default long-term bracket (15%) if no application date known
-  if (appDate && !Number.isNaN(appDate.getTime())) {
-    const diffMs = refDate.getTime() - appDate.getTime();
-    holdingDays = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
+  if (appDateSource) {
+    const refKey = toBrazilCalendarDateKey(refDate);
+    const appKey = toBrazilCalendarDateKey(appDateSource);
+    if (refKey && appKey) {
+      const [ry, rm, rd] = refKey.split('-').map(Number);
+      const [ay, am, ad] = appKey.split('-').map(Number);
+      const refUtc = Date.UTC(ry, rm - 1, rd);
+      const appUtc = Date.UTC(ay, am - 1, ad);
+      holdingDays = Math.max(0, Math.round((refUtc - appUtc) / 86_400_000));
+    }
   }
 
   const irRate = getFixedIncomeIRRate(params.isTaxExempt, holdingDays);

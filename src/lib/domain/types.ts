@@ -1,5 +1,88 @@
 import Decimal from 'decimal.js';
 
+// Prevent scientific notation (e.g. "5e-8") for 8-decimal crypto balances and keep high intermediate precision
+Decimal.set({ precision: 28, toExpNeg: -20, toExpPos: 28 });
+
+const BRAZIL_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Sao_Paulo',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+export function parseDecimalSafe(value: unknown): Decimal | null {
+  if (value === null || value === undefined || typeof value === 'boolean') return null;
+  const raw = typeof value === 'number' ? String(value) : typeof value === 'string' ? value.trim() : null;
+  if (raw === null || raw === '') return null;
+  try {
+    const dec = new Decimal(raw);
+    return dec.isFinite() ? dec : null;
+  } catch {
+    return null;
+  }
+}
+
+export function todayBrazilIso(now: Date = new Date()): string {
+  return BRAZIL_DATE_FORMATTER.format(now);
+}
+
+/**
+ * Normalizes a Date or date string to YYYY-MM-DD in Brazilian calendar (America/Sao_Paulo).
+ * Preserves pure YYYY-MM-DD dates and legacy midnight-UTC stored dates (00:00:00.000Z)
+ * while converting real timestamps with non-zero UTC time to America/Sao_Paulo.
+ */
+export function toBrazilCalendarDateKey(input: Date | string): string {
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      return trimmed;
+    }
+    if (/^\d{4}-\d{2}-\d{2}T00:00:00(?:\.000)?Z$/i.test(trimmed)) {
+      return trimmed.slice(0, 10);
+    }
+    const dt = new Date(trimmed);
+    if (Number.isNaN(dt.getTime())) return '';
+    return BRAZIL_DATE_FORMATTER.format(dt);
+  }
+
+  if (Number.isNaN(input.getTime())) return '';
+  if (
+    input.getUTCHours() === 0 &&
+    input.getUTCMinutes() === 0 &&
+    input.getUTCSeconds() === 0 &&
+    input.getUTCMilliseconds() === 0
+  ) {
+    return input.toISOString().slice(0, 10);
+  }
+  return BRAZIL_DATE_FORMATTER.format(input);
+}
+
+/**
+ * Parses YYYY-MM-DD into UTC noon (12:00:00Z = 09:00 BRT) so UTC and BRT calendar dates
+ * never diverge across day/year boundaries. Also accepts full ISO strings with timezone.
+ */
+export function parseInputDateToUtcNoon(input: string): Date | null {
+  const trimmed = input.trim();
+  const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (dateOnlyMatch) {
+    const y = Number(dateOnlyMatch[1]);
+    const m = Number(dateOnlyMatch[2]);
+    const d = Number(dateOnlyMatch[3]);
+    const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0, 0));
+    if (
+      dt.getUTCFullYear() !== y ||
+      dt.getUTCMonth() !== m - 1 ||
+      dt.getUTCDate() !== d
+    ) {
+      return null;
+    }
+    return dt;
+  }
+
+  const dt = new Date(trimmed);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
 export type AssetClassType =
   | 'RENDA_FIXA'
   | 'ACOES_NACIONAIS'
