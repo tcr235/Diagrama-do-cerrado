@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { buildIrpfCsv } from '@/components/IrpfTab';
 import {
   calculateAnnualIncomeSummary,
   calculateBensEDireitos,
@@ -329,5 +330,329 @@ describe('IRPF Brasil Domain Engine (src/domain/irpf.ts)', () => {
     const bens = calculateBensEDireitos(assets, 2025);
     const triggers = calculateObligationTriggers(bens, gains, summary);
     expect(triggers.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('prevents UTC/BRT year-boundary leaks on 31/12 22:30 BRT, legacy midnight UTC, and 01/01 00:10 BRT', () => {
+    const assets: IrpfAssetInput[] = [
+      {
+        id: 'tz-asset',
+        ticker: 'VALE3',
+        name: 'Vale S.A.',
+        classType: 'ACOES_NACIONAIS',
+        cnpj: '33.592.510/0001-54',
+        broker: 'XP',
+        isTaxExempt: false,
+        transactions: [
+          // Legacy midnight UTC on 31/12/2025 -> stays 2025-12-31
+          { id: 'tz1', assetId: 'tz-asset', type: 'BUY', date: new Date('2025-12-31T00:00:00.000Z'), quantity: '100', unitPrice: '50.00' },
+          // Trade at 2025-12-31 22:30 BRT (which is 2026-01-01T01:30:00.000Z in UTC!) -> MUST belong to 2025!
+          { id: 'tz2', assetId: 'tz-asset', type: 'BUY', date: new Date('2026-01-01T01:30:00.000Z'), quantity: '100', unitPrice: '60.00' },
+          // Trade at 2026-01-01 00:10 BRT (2026-01-01T03:10:00.000Z) -> MUST belong strictly to 2026!
+          { id: 'tz3', assetId: 'tz-asset', type: 'BUY', date: new Date('2026-01-01T03:10:00.000Z'), quantity: '50', unitPrice: '70.00' },
+        ],
+      },
+    ];
+
+    const bens2025 = calculateBensEDireitos(assets, 2025);
+    expect(bens2025.items).toHaveLength(1);
+    expect(bens2025.items[0].quantityCurrentYear.toNumber()).toBe(200);
+    expect(bens2025.items[0].situationCurrentYear.toNumber()).toBe(11000);
+
+    const bens2026 = calculateBensEDireitos(assets, 2026);
+    expect(bens2026.items[0].quantityPrevYear.toNumber()).toBe(200);
+    expect(bens2026.items[0].situationPrevYear.toNumber()).toBe(11000);
+    expect(bens2026.items[0].quantityCurrentYear.toNumber()).toBe(250);
+    expect(bens2026.items[0].situationCurrentYear.toNumber()).toBe(14500);
+  });
+
+  it('handles full multi-month IRPF chain (Jan loss -> Feb exempt -> Mar offset -> Apr R$ 6.50 accum -> May R$ 8.00 = R$ 14.50 DARF) and shared 6015 minimum', () => {
+    const assets: IrpfAssetInput[] = [
+      {
+        id: 'acao-chain',
+        ticker: 'PETR4',
+        name: 'Petrobras',
+        classType: 'ACOES_NACIONAIS',
+        isTaxExempt: false,
+        transactions: [
+          // Initial position: 1000 @ R$ 30.00
+          { id: 'b0', assetId: 'acao-chain', type: 'BUY', date: '2024-06-01', quantity: '1000', unitPrice: '30.00' },
+          // Jan: Sell 1000 @ 25.00 -> Loss of R$ 5,000
+          { id: 'sJan', assetId: 'acao-chain', type: 'SELL', date: '2025-01-15', quantity: '1000', unitPrice: '25.00' },
+          // Rebuy 3000 @ 20.00 -> fresh PM = R$ 20.00
+          { id: 'bJan', assetId: 'acao-chain', type: 'BUY', date: '2025-01-20', quantity: '3000', unitPrice: '20.00' },
+          // Feb: Sell 500 @ 30.00 -> gross = R$ 15,000 (<= 20k), profit = R$ 5,000 -> EXEMPT & preserves R$ 5,000 loss!
+          { id: 'sFeb', assetId: 'acao-chain', type: 'SELL', date: '2025-02-10', quantity: '500', unitPrice: '30.00' },
+          // Mar: Sell 1200 @ 25.00 -> gross = R$ 30,000 (> 20k), profit = R$ 6,000.
+          // Consumes R$ 5,000 loss -> taxable = R$ 1,000 -> DARF = R$ 150.00!
+          { id: 'sMar', assetId: 'acao-chain', type: 'SELL', date: '2025-03-10', quantity: '1200', unitPrice: '25.00' },
+        ],
+      },
+      {
+        id: 'fii-chain',
+        ticker: 'KNRI11',
+        name: 'Kinea Renda FII',
+        classType: 'FIIS',
+        isTaxExempt: true,
+        transactions: [
+          { id: 'fb1', assetId: 'fii-chain', type: 'BUY', date: '2025-03-01', quantity: '100', unitPrice: '100.00' },
+          // Apr: Sell 20 @ 101.625 -> profit = 32.50 -> 20% = R$ 6.50 (< 10 -> ACCUMULATED_UNDER_10)
+          { id: 'fsApr', assetId: 'fii-chain', type: 'SELL', date: '2025-04-10', quantity: '20', unitPrice: '101.625' },
+          // May: Sell 20 @ 102.00 -> profit = 40.00 -> 20% = R$ 8.00 + 6.50 carry = R$ 14.50 (DARF_TO_PAY!)
+          { id: 'fsMay', assetId: 'fii-chain', type: 'SELL', date: '2025-05-10', quantity: '20', unitPrice: '102.00' },
+        ],
+      },
+    ];
+
+    const gains = calculateMonthlyCapitalGains(assets, 2025);
+
+    // Jan: R$ 5,000 loss
+    expect(gains.acoes[0].status).toBe('LOSS');
+    expect(gains.acoes[0].remainingLossBalance.toNumber()).toBe(5000);
+
+    // Feb: Exempt profit, loss untouched!
+    expect(gains.acoes[1].status).toBe('EXEMPT');
+    expect(gains.acoes[1].exemptProfit.toNumber()).toBe(5000);
+    expect(gains.acoes[1].remainingLossBalance.toNumber()).toBe(5000);
+
+    // Mar: Consumes R$ 5,000 loss, taxes remaining R$ 1,000 at 15% = R$ 150.00
+    expect(gains.acoes[2].status).toBe('DARF_TO_PAY');
+    expect(gains.acoes[2].lossCompensated.toNumber()).toBe(5000);
+    expect(gains.acoes[2].remainingLossBalance.toNumber()).toBe(0);
+    expect(gains.acoes[2].darfPayable.toNumber()).toBe(150);
+
+    // Apr: FII DARF = R$ 6.50 < R$ 10 -> ACCUMULATED_UNDER_10
+    expect(gains.fiis[3].status).toBe('ACCUMULATED_UNDER_10');
+    expect(gains.fiis[3].monthDarfComputed.toNumber()).toBe(6.5);
+    expect(gains.fiis[3].darfPayable.toNumber()).toBe(0);
+    expect(gains.fiis[3].accumulatedDarfCarryOut.toNumber()).toBe(6.5);
+
+    // May: FII DARF = R$ 8.00 + R$ 6.50 = R$ 14.50 -> DARF_TO_PAY
+    expect(gains.fiis[4].status).toBe('DARF_TO_PAY');
+    expect(gains.fiis[4].accumulatedDarfCarryIn.toNumber()).toBe(6.5);
+    expect(gains.fiis[4].monthDarfComputed.toNumber()).toBe(8);
+    expect(gains.fiis[4].darfPayable.toNumber()).toBe(14.5);
+    expect(gains.fiis[4].accumulatedDarfCarryOut.toNumber()).toBe(0);
+
+    expect(gains.totals.totalDarfYear.toNumber()).toBe(164.5);
+    expect(gains.totals.pendingDarfUnder10CarryOut.toNumber()).toBe(0);
+  });
+
+  it('consolidates DARF 6015 across Ações + FIIs (>= R$ 10) while keeping Cripto 4600 separate and clamping IRRF safely', () => {
+    const assets: IrpfAssetInput[] = [
+      {
+        id: 'ac6015',
+        ticker: 'ITUB4',
+        name: 'Itaú',
+        classType: 'ACOES_NACIONAIS',
+        isTaxExempt: false,
+        transactions: [
+          { id: 'ab', assetId: 'ac6015', type: 'BUY', date: '2025-01-01', quantity: '1000', unitPrice: '24.96' },
+          // Sell 1000 @ 25.00 -> gross 25,000 (> 20k), profit = 40.00 -> 15% = R$ 6.00 (code 6015)
+          { id: 'as', assetId: 'ac6015', type: 'SELL', date: '2025-06-15', quantity: '1000', unitPrice: '25.00' },
+          // Month 7: IRRF > grossTax should never produce negative DARF
+          { id: 'ab2', assetId: 'ac6015', type: 'BUY', date: '2025-07-01', quantity: '1000', unitPrice: '24.99' },
+          { id: 'as2', assetId: 'ac6015', type: 'SELL', date: '2025-07-10', quantity: '1000', unitPrice: '25.00', irrf: '15.00' },
+        ],
+      },
+      {
+        id: 'fii6015',
+        ticker: 'HGLG11',
+        name: 'Pátria Log',
+        classType: 'FIIS',
+        isTaxExempt: true,
+        transactions: [
+          { id: 'fb', assetId: 'fii6015', type: 'BUY', date: '2025-01-01', quantity: '10', unitPrice: '100.00' },
+          // June: Sell 10 @ 103.00 -> profit = R$ 30.00 -> 20% = R$ 6.00 (code 6015)
+          { id: 'fs', assetId: 'fii6015', type: 'SELL', date: '2025-06-20', quantity: '10', unitPrice: '103.00' },
+        ],
+      },
+      {
+        id: 'btc4600',
+        ticker: 'BTC',
+        name: 'Bitcoin',
+        classType: 'CRIPTO',
+        isTaxExempt: false,
+        isForeignExchange: false,
+        transactions: [
+          { id: 'cb', assetId: 'btc4600', type: 'BUY', date: '2025-01-01', quantity: '0.10000005', unitPrice: '399600' },
+          // June: Sell 0.10000000 @ 400,000 -> gross 40,000 (> 35k), profit = 40.00 -> 15% = R$ 6.00 (DARF 4600, separate from 6015!)
+          { id: 'cs', assetId: 'btc4600', type: 'SELL', date: '2025-06-25', quantity: '0.10000000', unitPrice: '400000' },
+        ],
+      },
+    ];
+
+    const gains = calculateMonthlyCapitalGains(assets, 2025);
+
+    // June DARF 6015: 6.00 (Ações) + 6.00 (FIIs) = 12.00 (>= 10) -> BOTH payable!
+    expect(gains.acoes[5].status).toBe('DARF_TO_PAY');
+    expect(gains.acoes[5].darfPayable.toNumber()).toBe(6);
+    expect(gains.fiis[5].status).toBe('DARF_TO_PAY');
+    expect(gains.fiis[5].darfPayable.toNumber()).toBe(6);
+
+    // June Cripto 4600: R$ 6.00 stays accumulated (< R$ 10)
+    expect(gains.criptoNacional[5].status).toBe('ACCUMULATED_UNDER_10');
+    expect(gains.criptoNacional[5].darfPayable.toNumber()).toBe(0);
+    expect(gains.criptoNacional[5].accumulatedDarfCarryOut.toNumber()).toBe(6);
+
+    // July Ações: IRRF clamped cleanly, zero negative DARF
+    expect(gains.acoes[6].darfPayable.toNumber()).toBe(0);
+
+    // Remaining 0.00000005 BTC in Bens e Direitos without scientific notation
+    const bens = calculateBensEDireitos(assets, 2025);
+    const btcItem = bens.items.find((i) => i.ticker === 'BTC')!;
+    expect(btcItem.quantityCurrentYear.toString()).toBe('0.00000005');
+  });
+
+  it('builds a valid BOM-prefixed semicolon CSV with foreign crypto section and zero NaN/undefined', () => {
+    const csv = buildIrpfCsv({
+      portfolio: { id: 'p1', name: 'Carteira QA' },
+      year: 2025,
+      prevYear: 2024,
+      availableYears: [2025],
+      bensEDireitos: {
+        year: 2025,
+        prevYear: 2024,
+        totalSituationPrevYear: 0,
+        totalSituationCurrentYear: 1200.5,
+        assetsMissingCnpjCount: 0,
+        items: [
+          {
+            assetId: 'a1',
+            ticker: 'BTC',
+            name: 'Bitcoin',
+            classType: 'CRIPTO',
+            cnpj: null,
+            broker: 'BTG Mynt',
+            isTaxExempt: false,
+            isForeignExchange: false,
+            rfb: {
+              groupCode: '08',
+              itemCode: '01',
+              groupLabel: 'Criptoativos',
+              itemLabel: 'BTC',
+              isForeignAsset: false,
+            },
+            quantityPrevYear: '0',
+            averagePricePrevYear: 0,
+            situationPrevYear: 0,
+            quantityCurrentYear: '0.00123456',
+            averagePriceCurrentYear: 500000,
+            situationCurrentYear: 617.28,
+            isClosedOut: false,
+            discriminationText: '0.00123456 BTC',
+          },
+        ],
+      },
+      capitalGains: {
+        year: 2025,
+        initialCarryoverAcoes: 0,
+        initialCarryoverFiis: 50,
+        endingLossAcoes: 0,
+        endingLossFiis: 100,
+        acoes: [],
+        fiis: [
+          {
+            month: 7,
+            year: 2025,
+            category: 'FIIS',
+            grossSalesVolume: 2200,
+            netResult: 250,
+            exemptProfit: 0,
+            lossCompensated: 50,
+            remainingLossBalance: 0,
+            taxableProfit: 200,
+            taxRate: 0.2,
+            grossTax: 40,
+            irrfDeducted: 0.11,
+            monthDarfComputed: 39.89,
+            accumulatedDarfCarryIn: 0,
+            darfPayable: 39.89,
+            accumulatedDarfCarryOut: 0,
+            darfCode: '6015',
+            dueDate: '29/08/2025',
+            dueDateIso: '2025-08-29',
+            status: 'DARF_TO_PAY',
+            sales: [],
+          },
+        ],
+        criptoNacional: [],
+        foreignCryptoAnnual: {
+          grossSalesVolume: 20000,
+          netAnnualResult: 5000,
+          estimatedAnnualTax15Pct: 750,
+          sales: [
+            {
+              transactionId: 's1',
+              date: '2025-09-01',
+              assetId: 'eth',
+              ticker: 'ETH',
+              name: 'Ethereum',
+              classType: 'CRIPTO',
+              isForeignExchange: true,
+              quantity: '1',
+              unitPrice: 20000,
+              averagePriceAtSale: 15000,
+              grossProceeds: 20000,
+              fees: 0,
+              irrf: 0,
+              costBasis: 15000,
+              netResult: 5000,
+            },
+          ],
+        },
+        totals: {
+          totalB3GrossSalesYear: 2200,
+          totalExemptProfitAcoes: 0,
+          totalExemptProfitCripto: 0,
+          totalDarfAcoes: 0,
+          totalDarfFiis: 39.89,
+          totalDarfCripto: 0,
+          totalDarfYear: 39.89,
+          pendingDarfUnder10CarryOut: 0,
+          hasAnyTaxableOperation: true,
+        },
+      },
+      incomeSummary: {
+        year: 2025,
+        totalExempt: 150,
+        totalExclusive: 100,
+        exemptItems: [
+          {
+            key: 'k1',
+            assetId: 'b1',
+            ticker: 'BBAS3',
+            name: 'Banco do Brasil',
+            cnpj: '00.000.000/0001-91',
+            rfbCode: '09',
+            categoryLabel: 'Dividendos',
+            totalAmount: 150,
+            entriesCount: 1,
+          },
+        ],
+        exclusiveItems: [
+          {
+            key: 'k2',
+            assetId: 'b1',
+            ticker: 'BBAS3',
+            name: 'Banco do Brasil',
+            cnpj: '00.000.000/0001-91',
+            rfbCode: '10',
+            categoryLabel: 'JCP',
+            totalAmount: 100,
+            entriesCount: 1,
+          },
+        ],
+      },
+      obligationTriggers: [],
+    });
+
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+    expect(csv).not.toContain('NaN');
+    expect(csv).not.toContain('undefined');
+    expect(csv).toContain('0.00123456');
+    expect(csv).toContain('617,28');
+    expect(csv).toContain('39,89');
+    expect(csv).toContain('2B. CRIPTO EXTERIOR - LEI 14.754/2023');
+    expect(csv).toContain('750,00');
   });
 });

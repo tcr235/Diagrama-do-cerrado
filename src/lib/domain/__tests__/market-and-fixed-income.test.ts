@@ -331,4 +331,52 @@ describe('B3 Market Data & Fixed Income Rules (b3-market-data skill)', () => {
     expect(selic.grossAnnualRate.toNumber()).toBeGreaterThan(0.12);
     expect(selic.estimatedMonthlyIncome.toNumber()).toBeGreaterThan(80);
   });
+
+  it('respects exact regressive IR day boundaries (180/181/360/361/720/721) and IPCA nominal vs real toggle', () => {
+    expect(getFixedIncomeIRRate(false, 180).toNumber()).toBe(0.225);
+    expect(getFixedIncomeIRRate(false, 181).toNumber()).toBe(0.2);
+    expect(getFixedIncomeIRRate(false, 360).toNumber()).toBe(0.2);
+    expect(getFixedIncomeIRRate(false, 361).toNumber()).toBe(0.175);
+    expect(getFixedIncomeIRRate(false, 720).toNumber()).toBe(0.175);
+    expect(getFixedIncomeIRRate(false, 721).toNumber()).toBe(0.15);
+
+    // Calendar-date day count immunity (2026-01-01 to 2026-06-30 = 180d -> 22.5%; 2026-07-01 = 181d -> 20%)
+    const cdbDay180 = estimateFixedIncomeReturn({
+      details: { indexer: 'PRE', contractedRate: 12, applicationDate: '2026-01-01' },
+      currentValue: '10000',
+      isTaxExempt: false,
+      macroRates: { cdiRateAnnual: '0.1325', ipcaRateAnnual: '0.045', useRealIpcaForIncome: false },
+      referenceDate: new Date('2026-06-30T22:00:00-03:00'),
+    });
+    expect(cdbDay180.irRate.toNumber()).toBe(0.225);
+
+    const cdbDay181 = estimateFixedIncomeReturn({
+      details: { indexer: 'PRE', contractedRate: 12, applicationDate: '2026-01-01' },
+      currentValue: '10000',
+      isTaxExempt: false,
+      macroRates: { cdiRateAnnual: '0.1325', ipcaRateAnnual: '0.045', useRealIpcaForIncome: false },
+      referenceDate: new Date('2026-07-01T00:05:00-03:00'),
+    });
+    expect(cdbDay181.irRate.toNumber()).toBe(0.2);
+
+    // IPCA + 6% nominal vs real
+    const ipcaNominal = estimateFixedIncomeReturn({
+      details: { indexer: 'IPCA', contractedRate: 6, applicationDate: '2020-01-01' },
+      currentValue: '10000',
+      isTaxExempt: false,
+      macroRates: { cdiRateAnnual: '0.1325', ipcaRateAnnual: '0.05', useRealIpcaForIncome: false },
+      referenceDate: new Date('2026-01-01'),
+    });
+    // (1.05 * 1.06) - 1 = 0.113
+    expect(ipcaNominal.grossAnnualRate.toNumber()).toBeCloseTo(0.113, 6);
+
+    const ipcaReal = estimateFixedIncomeReturn({
+      details: { indexer: 'IPCA', contractedRate: 6, applicationDate: '2020-01-01' },
+      currentValue: '10000',
+      isTaxExempt: false,
+      macroRates: { cdiRateAnnual: '0.1325', ipcaRateAnnual: '0.05', useRealIpcaForIncome: true },
+      referenceDate: new Date('2026-01-01'),
+    });
+    expect(ipcaReal.grossAnnualRate.toNumber()).toBeCloseTo(0.06, 6);
+  });
 });
