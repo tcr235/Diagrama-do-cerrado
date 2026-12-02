@@ -1,0 +1,135 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model SystemSettings {
+  id                   String   @id @default("default")
+  cdiRateAnnual        Decimal  @default(0.1325)
+  ipcaRateAnnual       Decimal  @default(0.045)
+  useRealIpcaForIncome Boolean  @default(false)
+  updatedAt            DateTime @updatedAt
+}
+
+model Portfolio {
+  id                      String             @id @default(cuid())
+  name                    String
+  description             String?
+  targetMonthlyIncome     Decimal            @default(0)
+  emergencyReserveBalance Decimal            @default(0)
+  createdAt               DateTime           @default(now())
+  updatedAt               DateTime           @updatedAt
+  targets                 AssetClassTarget[]
+  assets                  Asset[]
+  taxLossCarryovers       TaxLossCarryover[]
+}
+
+model AssetClassTarget {
+  id               String    @id @default(cuid())
+  portfolioId      String
+  classType        String // RENDA_FIXA | ACOES_NACIONAIS | FIIS | CRIPTO | INTERNACIONAL
+  targetPercentage Decimal
+  portfolio        Portfolio @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+
+  @@unique([portfolioId, classType])
+}
+
+model Asset {
+  id                 String                 @id @default(cuid())
+  portfolioId        String
+  classType          String // RENDA_FIXA | ACOES_NACIONAIS | FIIS | CRIPTO | INTERNACIONAL
+  ticker             String
+  name               String
+  cnpj               String?
+  broker             String?
+  isTaxExempt        Boolean                @default(false)
+  isForeignExchange  Boolean                @default(false)
+  fixedIncomeDetails String? // JSON: { indexer: 'PRE'|'CDI'|'IPCA'|'SELIC', ... }
+  score              Int                    @default(1)
+  useManualScore     Boolean                @default(false)
+  manualPrice        Decimal?
+  manualDY           Decimal? // Annual dividend yield as decimal fraction (e.g. 0.095 = 9.5%)
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+  portfolio          Portfolio              @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+  answers            AssetCriterionAnswer[]
+  transactions       Transaction[]
+  dividends          DividendLog[]
+
+  @@unique([portfolioId, ticker])
+}
+
+model Criterion {
+  id        String                 @id @default(cuid())
+  classType String // ACOES_NACIONAIS | FIIS | RENDA_FIXA | CRIPTO | INTERNACIONAL
+  question  String
+  order     Int                    @default(0)
+  active    Boolean                @default(true)
+  createdAt DateTime               @default(now())
+  answers   AssetCriterionAnswer[]
+}
+
+model AssetCriterionAnswer {
+  id          String    @id @default(cuid())
+  assetId     String
+  criterionId String
+  answer      Boolean   @default(false)
+  asset       Asset     @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  criterion   Criterion @relation(fields: [criterionId], references: [id], onDelete: Cascade)
+
+  @@unique([assetId, criterionId])
+}
+
+model Transaction {
+  id        String   @id @default(cuid())
+  assetId   String
+  type      String // BUY | SELL | SPLIT | BONUS
+  date      DateTime
+  quantity  Decimal
+  unitPrice Decimal
+  fees      Decimal  @default(0)
+  irrf      Decimal  @default(0)
+  notes     String?
+  createdAt DateTime @default(now())
+  asset     Asset    @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@index([assetId, date])
+}
+
+model DividendLog {
+  id          String   @id @default(cuid())
+  assetId     String
+  paymentDate DateTime
+  type        String // DIVIDENDO | JCP | RENDIMENTO_FII | CUPOM_RF
+  netAmount   Decimal
+  notes       String?
+  createdAt   DateTime @default(now())
+  asset       Asset    @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@index([assetId, paymentDate])
+}
+
+model MarketQuoteCache {
+  ticker           String   @id
+  price            Decimal
+  dividendYield12m Decimal?
+  currency         String   @default("BRL")
+  source           String // YAHOO | COINGECKO | BRAPI | MANUAL
+  updatedAt        DateTime @updatedAt
+}
+
+model TaxLossCarryover {
+  id                 String    @id @default(cuid())
+  portfolioId        String
+  year               Int
+  category           String // ACOES_SWING | FIIS
+  initialLossBalance Decimal   @default(0)
+  updatedAt          DateTime  @updatedAt
+  portfolio          Portfolio @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+
+  @@unique([portfolioId, year, category])
+}
